@@ -16,6 +16,7 @@ The screenshots use a generated test clip with the frame number burned in; the `
 - **Pinch to zoom** (up to 10×) and drag to pan while zoomed. Tap `N× reset` to go back.
 - **Double tap** left / right half of the video: −5s / +5s.
 - **Playback speed**: 0.1x – 2x.
+- **Clips**: `[▶` / `◀]` mark the current frame as clip start / end, then **Save**. The clip is cut frame-accurately (only the frames up to the first keyframe are re-encoded; the rest is copied losslessly) and saved next to the original, e.g. `DCIM/GoPro/GX010764.MP4-slice-705-715.mp4`. Finding the original's folder needs the video access permission; without it (or for cloud-only videos) clips go to `Movies/Futsal Player/`.
 - Current frame number and fps shown at the top right.
 
 ## Opening videos

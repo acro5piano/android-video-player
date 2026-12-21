@@ -1,14 +1,18 @@
 package com.acro5piano.futsalplayer
 
+import android.Manifest
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.TextureView
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenDocument
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.annotation.DrawableRes
 import androidx.annotation.OptIn as AndroidXOptIn
 import androidx.compose.foundation.background
@@ -24,10 +28,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -61,11 +67,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -73,6 +82,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.PlaybackException
@@ -82,16 +92,19 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
+import kotlin.math.max
+import kotlin.math.roundToLong
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlin.math.max
-import kotlin.math.roundToLong
 
 private val SPEEDS = listOf(0.1f, 0.25f, 0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f)
 private const val MAX_ZOOM = 10f
 private const val DOUBLE_TAP_SEEK_MS = 5_000L
 private const val DEFAULT_FPS = 30f
+private val CLIP_COLOR = Color(0xFFFFC107)
 
 @Composable
 fun PlayerScreen(player: ExoPlayer, videoUri: Uri?, onOpen: (Uri) -> Unit) {
@@ -107,7 +120,7 @@ fun PlayerScreen(player: ExoPlayer, videoUri: Uri?, onOpen: (Uri) -> Unit) {
         if (videoUri == null) {
             EmptyState(onPick = pickVideo)
         } else {
-            VideoPlayer(player = player, onPick = pickVideo)
+            VideoPlayer(player = player, videoUri = videoUri, onPick = pickVideo)
         }
     }
 }
@@ -191,7 +204,7 @@ private class FrameStepper(private val player: ExoPlayer) : VideoFrameMetadataLi
 
 @AndroidXOptIn(UnstableApi::class)
 @Composable
-private fun VideoPlayer(player: ExoPlayer, onPick: () -> Unit) {
+private fun VideoPlayer(player: ExoPlayer, videoUri: Uri, onPick: () -> Unit) {
     val ui = remember { PlayerUiState() }
     val stepper = remember(player) { FrameStepper(player) }
     DisposableEffect(stepper) {
@@ -200,6 +213,59 @@ private fun VideoPlayer(player: ExoPlayer, onPick: () -> Unit) {
     }
     var scrubPositionMs by remember { mutableStateOf<Long?>(null) }
     val activity = LocalActivity.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // Clip marks are frame numbers so the clip starts and ends on exactly the frames that were shown.
+    var clipStartFrame by remember(videoUri) { mutableStateOf<Long?>(null) }
+    var clipEndFrame by remember(videoUri) { mutableStateOf<Long?>(null) }
+    var exportJob by remember { mutableStateOf<Job?>(null) }
+    var exportStatus by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(exportStatus, exportJob) {
+        if (exportJob == null && exportStatus != null) {
+            delay(6_000)
+            exportStatus = null
+        }
+    }
+    val frameToMs = { frame: Long -> (frame * 1000 / ui.fps).roundToLong() }
+
+    fun startExport() {
+        if (Build.VERSION.SDK_INT < 29) return
+        val (first, last) = listOf(clipStartFrame ?: return, clipEndFrame ?: return).sorted()
+        val usPerFrame = 1_000_000.0 / ui.fps
+        // Quarter-frame margins absorb timestamp jitter; the last marked frame is included.
+        val startUs = max(0L, ((first - 0.25) * usPerFrame).toLong())
+        val endUs = ((last + 0.75) * usPerFrame).toLong()
+        player.pause()
+        exportJob = scope.launch {
+            exportStatus = "Saving clip…"
+            try {
+                val path = ClipExporter.export(context, videoUri, startUs, endUs) { exportStatus = "Saving clip… $it%" }
+                exportStatus = "Saved $path"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                exportStatus = "Save failed: ${e.message}"
+            } finally {
+                exportJob = null
+            }
+        }
+    }
+
+    // Reading media is only needed to find the original's folder; without it the clip goes to Movies/.
+    val mediaPermission = if (Build.VERSION.SDK_INT >= 33) {
+        Manifest.permission.READ_MEDIA_VIDEO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(RequestPermission()) { startExport() }
+    val saveClip = {
+        if (ContextCompat.checkSelfPermission(context, mediaPermission) == PackageManager.PERMISSION_GRANTED) {
+            startExport()
+        } else {
+            permissionLauncher.launch(mediaPermission)
+        }
+    }
 
     DisposableEffect(player) {
         fun sync() {
@@ -259,14 +325,42 @@ private fun VideoPlayer(player: ExoPlayer, onPick: () -> Unit) {
                     .weight(1f)
                     .fillMaxWidth(),
             )
+            if (clipStartFrame != null || clipEndFrame != null || exportStatus != null) {
+                ClipBar(
+                    startMs = clipStartFrame?.let(frameToMs),
+                    endMs = clipEndFrame?.let(frameToMs),
+                    status = exportStatus,
+                    exporting = exportJob != null,
+                    onSave = saveClip,
+                    onCancel = {
+                        exportJob?.cancel()
+                        exportStatus = null
+                    },
+                    onClear = {
+                        clipStartFrame = null
+                        clipEndFrame = null
+                    },
+                )
+            }
             Controls(
                 wide = wide,
                 showPlayButton = ui.showPlayButton,
                 positionMs = scrubPositionMs ?: ui.positionMs,
                 durationMs = ui.durationMs,
                 speed = ui.speed,
+                clipStartMs = clipStartFrame?.let(frameToMs),
+                clipEndMs = clipEndFrame?.let(frameToMs),
                 onPlayPause = { Util.handlePlayPauseButtonAction(player) },
                 onFrameStep = { delta -> stepper.step(delta, ui.fps) },
+                // Saving needs MediaStore.RELATIVE_PATH (Android 10+).
+                onMarkClip = if (Build.VERSION.SDK_INT >= 29) {
+                    { isStart ->
+                        val frame = stepper.frameAt(ui.positionMs, ui.fps)
+                        if (isStart) clipStartFrame = frame else clipEndFrame = frame
+                    }
+                } else {
+                    null
+                },
                 onScrub = { positionMs ->
                     if (scrubPositionMs == null) player.setScrubbingModeEnabled(true)
                     scrubPositionMs = positionMs
@@ -437,8 +531,11 @@ private fun Controls(
     positionMs: Long,
     durationMs: Long,
     speed: Float,
+    clipStartMs: Long?,
+    clipEndMs: Long?,
     onPlayPause: () -> Unit,
     onFrameStep: (delta: Int) -> Unit,
+    onMarkClip: ((isStart: Boolean) -> Unit)?,
     onScrub: (Long) -> Unit,
     onScrubFinished: () -> Unit,
     onSpeed: (Float) -> Unit,
@@ -459,6 +556,10 @@ private fun Controls(
         )
         RepeatingIconButton(R.drawable.ic_frame_back, "Previous frame") { onFrameStep(-1) }
         RepeatingIconButton(R.drawable.ic_frame_forward, "Next frame") { onFrameStep(1) }
+        if (onMarkClip != null) {
+            SmallIconButton(R.drawable.ic_clip_start, "Mark clip start") { onMarkClip(true) }
+            SmallIconButton(R.drawable.ic_clip_end, "Mark clip end") { onMarkClip(false) }
+        }
     }
     val timeline = @Composable { modifier: Modifier ->
         Row(modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -483,7 +584,18 @@ private fun Controls(
                 track = { state ->
                     SliderDefaults.Track(
                         sliderState = state,
-                        modifier = Modifier.height(4.dp),
+                        modifier = Modifier
+                            .height(4.dp)
+                            .drawWithContent {
+                                drawContent()
+                                val marks = listOfNotNull(clipStartMs, clipEndMs)
+                                if (marks.isEmpty() || durationMs <= 0) return@drawWithContent
+                                val from = size.width * marks.min() / durationMs
+                                val to = size.width * marks.max() / durationMs
+                                // A lone mark shows as a tick.
+                                val width = max(to - from, 2.dp.toPx())
+                                drawRect(CLIP_COLOR, topLeft = Offset(from, 0f), size = Size(width, size.height))
+                            },
                         colors = SliderDefaults.colors(
                             activeTrackColor = Color.White,
                             inactiveTrackColor = Color.White.copy(alpha = 0.25f),
@@ -528,6 +640,43 @@ private fun Controls(
                 SpeedButton(speed, onSpeed)
                 fullscreenButton()
             }
+        }
+    }
+}
+
+@Composable
+private fun ClipBar(
+    startMs: Long?,
+    endMs: Long?,
+    status: String?,
+    exporting: Boolean,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+    onClear: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Color.Black)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+            .padding(horizontal = 12.dp)
+            .height(36.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (status != null) {
+            Text(status, color = Color.White, fontSize = 12.sp, maxLines = 1, modifier = Modifier.weight(1f))
+            if (exporting) TextButton(onClick = onCancel) { Text("Cancel", color = Color.White) }
+        } else {
+            val range = listOfNotNull(startMs, endMs).sorted()
+            val length = if (range.size == 2) "  (${"%.1f".format((range[1] - range[0]) / 1000.0)}s)" else ""
+            TimeText(
+                "Clip ${startMs?.let { formatTime(it, withFraction = true) } ?: "?"} – " +
+                    "${endMs?.let { formatTime(it, withFraction = true) } ?: "?"}$length",
+                color = CLIP_COLOR,
+            )
+            Spacer(Modifier.weight(1f))
+            TextButton(onClick = onClear) { Text("Clear", color = Color.White) }
+            TextButton(onClick = onSave, enabled = range.size == 2 && range[0] != range[1]) { Text("Save") }
         }
     }
 }
@@ -595,8 +744,8 @@ private fun RepeatingIconButton(@DrawableRes icon: Int, description: String, onS
 }
 
 @Composable
-private fun TimeText(text: String) {
-    Text(text, color = Color.White, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+private fun TimeText(text: String, color: Color = Color.White) {
+    Text(text, color = color, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
 }
 
 @Composable
